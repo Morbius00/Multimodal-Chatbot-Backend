@@ -1,20 +1,11 @@
 import { z } from 'zod';
-import {
-  generalPrompt,
-  educationPrompt,
-  financePrompt,
-  medicalPrompt,
-  technologyPrompt,
-  legalPrompt,
-  creativePrompt,
-  languagePrompt,
-  businessPrompt,
-  codingPrompt,
-} from '../prompts';
+import { buildSystemPrompt, COMPANIONS } from '../agent/prompt';
+import { DEFAULT_MODEL_ID, getModel } from '../config/models';
 
 export const AgentConfigSchema = z.object({
   key: z.string(),
   displayName: z.string(),
+  /** Full prompt (core behaviour + domain lens). The orchestrator rebuilds it per request to add today's date. */
   systemPrompt: z.string(),
   guardrails: z.object({
     medicalDisclaimer: z.boolean().optional(),
@@ -36,196 +27,50 @@ export const AgentConfigSchema = z.object({
 
 export type AgentConfig = z.infer<typeof AgentConfigSchema>;
 
-export const Agents = {
-  general: {
-    key: 'general',
-    displayName: 'AXORA Companion',
-    systemPrompt: generalPrompt,
-    guardrails: {},
-    enabledTools: ['search_docs', 'web_search'],
-    retrieval: { 
-      collections: ['global_faq', 'general_knowledge'], 
-      topK: 5 
-    },
-    model: { 
-      provider: 'google' as const, 
-      name: 'gemini-3-flash-preview' 
-    },
-    temperature: 0.5,
-    maxTokens: 2000,
-  },
-  
-  education: {
-    key: 'education',
-    displayName: 'Education Companion',
-    systemPrompt: educationPrompt,
-    guardrails: {},
-    enabledTools: ['search_docs', 'syllabus_lookup'],
-    retrieval: { 
-      collections: ['edu_faq', 'syllabus', 'policies'], 
-      topK: 6 
-    },
-    model: { 
-      provider: 'google' as const, 
-      name: 'gemini-3-flash-preview' 
-    },
-    temperature: 0.3,
-    maxTokens: 1200,
-  },
-  
-  finance: {
-    key: 'finance',
-    displayName: 'Finance Companion',
-    systemPrompt: financePrompt,
-    guardrails: { 
-      financialDisclaimer: true 
-    },
-    enabledTools: ['search_docs', 'get_quotes', 'fx_convert'],
-    retrieval: { 
-      collections: ['finance_docs', 'glossary'], 
-      topK: 6 
-    },
-    model: { 
-      provider: 'google' as const, 
-      name: 'gemini-3-flash-preview' 
-    },
-    temperature: 0.3,
-    maxTokens: 1000,
-  },
-  
-  medical: {
-    key: 'medical',
-    displayName: 'Medical Information Companion',
-    systemPrompt: medicalPrompt,
-    guardrails: { 
-      medicalDisclaimer: true 
-    },
-    enabledTools: ['search_docs', 'symptom_info'],
-    retrieval: { 
-      collections: ['medical_faq', 'consumer_guidelines'], 
-      topK: 6 
-    },
-    model: { 
-      provider: 'google' as const, 
-      name: 'gemini-3-flash-preview' 
-    },
-    temperature: 0.2,
-    maxTokens: 1000,
-  },
+const PRIMARY_MODEL = getModel(DEFAULT_MODEL_ID)!.provider;
+const TOOLS = ['web_search', 'read_webpage', 'search_documents', 'calculate', 'get_datetime'];
 
-  technology: {
-    key: 'technology',
-    displayName: 'Technology Companion',
-    systemPrompt: technologyPrompt,
-    guardrails: {},
-    enabledTools: ['search_docs', 'code_search', 'github_search'],
-    retrieval: { 
-      collections: ['tech_docs', 'code_examples', 'api_docs'], 
-      topK: 7 
-    },
-    model: { 
-      provider: 'google' as const, 
-      name: 'gemini-3-flash-preview' 
-    },
-    temperature: 0.3,
-    maxTokens: 2500,
-  },
+/**
+ * Every agent shares the same core behaviour and tools (see agent/prompt.ts);
+ * they differ only in display name, a short domain lens, and sampling temperature.
+ * Length is controlled by the prompt, not by a low token cap, so token limits are generous.
+ */
+const DEFINITIONS: Array<{ key: string; temperature: number; maxTokens?: number }> = [
+  { key: 'general', temperature: 0.6 },
+  { key: 'education', temperature: 0.4 },
+  { key: 'finance', temperature: 0.3 },
+  { key: 'medical', temperature: 0.3 },
+  { key: 'technology', temperature: 0.4 },
+  { key: 'legal', temperature: 0.3 },
+  { key: 'creative', temperature: 0.9 },
+  { key: 'language', temperature: 0.4 },
+  { key: 'business', temperature: 0.5 },
+  { key: 'coding', temperature: 0.2, maxTokens: 16384 },
+];
 
-  legal: {
-    key: 'legal',
-    displayName: 'Legal Information Companion',
-    systemPrompt: legalPrompt,
-    guardrails: { 
-      legalDisclaimer: true 
-    },
-    enabledTools: ['search_docs', 'legal_lookup'],
-    retrieval: { 
-      collections: ['legal_concepts', 'legal_faq'], 
-      topK: 6 
-    },
-    model: { 
-      provider: 'google' as const, 
-      name: 'gemini-3-flash-preview' 
-    },
-    temperature: 0.2,
-    maxTokens: 1500,
-  },
-
-  creative: {
-    key: 'creative',
-    displayName: 'Creative Companion',
-    systemPrompt: creativePrompt,
-    guardrails: {},
-    enabledTools: ['search_docs', 'image_inspiration', 'style_guide'],
-    retrieval: { 
-      collections: ['creative_resources', 'style_guides', 'writing_tips'], 
-      topK: 5 
-    },
-    model: { 
-      provider: 'google' as const, 
-      name: 'gemini-3-flash-preview' 
-    },
-    temperature: 0.8,
-    maxTokens: 2000,
-  },
-
-  language: {
-    key: 'language',
-    displayName: 'Language Companion',
-    systemPrompt: languagePrompt,
-    guardrails: {},
-    enabledTools: ['search_docs', 'translate', 'dictionary_lookup'],
-    retrieval: { 
-      collections: ['language_resources', 'grammar_guides', 'cultural_notes'], 
-      topK: 6 
-    },
-    model: { 
-      provider: 'google' as const, 
-      name: 'gemini-3-flash-preview' 
-    },
-    temperature: 0.4,
-    maxTokens: 1800,
-  },
-
-  business: {
-    key: 'business',
-    displayName: 'Business Companion',
-    systemPrompt: businessPrompt,
-    guardrails: {},
-    enabledTools: ['search_docs', 'market_research', 'competitor_analysis'],
-    retrieval: { 
-      collections: ['business_resources', 'case_studies', 'frameworks'], 
-      topK: 6 
-    },
-    model: { 
-      provider: 'google' as const, 
-      name: 'gemini-3-flash-preview' 
-    },
-    temperature: 0.4,
-    maxTokens: 2000,
-  },
-
-  coding: {
-    key: 'coding',
-    displayName: 'Code Master',
-    systemPrompt: codingPrompt,
-    guardrails: {},
-    enabledTools: ['search_docs', 'code_search', 'github_search', 'stack_overflow'],
-    retrieval: { 
-      collections: ['code_examples', 'api_docs', 'tech_docs', 'stackoverflow', 'github'], 
-      topK: 8 
-    },
-    model: { 
-      provider: 'google' as const, 
-      name: 'gemini-3-flash-preview' 
-    },
-    temperature: 0.2,
-    maxTokens: 4000,
-  },
-} as const satisfies Record<string, AgentConfig>;
+export const Agents: Record<string, AgentConfig> = Object.fromEntries(
+  DEFINITIONS.map((d) => [
+    d.key,
+    {
+      key: d.key,
+      displayName: COMPANIONS[d.key]!.displayName,
+      systemPrompt: buildSystemPrompt(d.key),
+      guardrails: {
+        medicalDisclaimer: d.key === 'medical',
+        financialDisclaimer: d.key === 'finance',
+        legalDisclaimer: d.key === 'legal',
+      },
+      enabledTools: TOOLS,
+      retrieval: { collections: [], topK: 5 },
+      model: { provider: 'google' as const, name: PRIMARY_MODEL },
+      temperature: d.temperature,
+      maxTokens: d.maxTokens ?? 8192,
+    } satisfies AgentConfig,
+  ])
+);
 
 export const getAgentConfig = (key: string): AgentConfig | null => {
-  return Agents[key as keyof typeof Agents] || null;
+  return Agents[key] ?? null;
 };
 
 export const getAllAgentConfigs = (): AgentConfig[] => {

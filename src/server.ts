@@ -6,6 +6,7 @@ import { connectMongoDB } from './db/mongo';
 import { logger } from './utils/logger';
 import { env } from './config/env';
 import { swaggerSpec } from './config/swagger';
+import { isAllowedOrigin } from './config/cors';
 
 // Import routes
 import authRouter from './routes/auth';
@@ -16,13 +17,22 @@ import chatRouter from './routes/chat';
 import adminKnowledgeRouter from './routes/admin.knowledge';
 import uploadRouter from './routes/upload';
 import filesRouter from './routes/files';
+import ttsRouter from './routes/tts';
+import settingsRouter from './routes/settings';
 
 const app = express();
+// Behind Render/Vercel/nginx the client IP is in X-Forwarded-For (needed for per-IP rate limits)
+if (env.NODE_ENV === 'production') app.set('trust proxy', 1);
 
 // Security middleware
 app.use(helmet());
+// CORS: see config/cors.ts (normalises the configured list; localhost always allowed outside production)
 app.use(cors({
-  origin: process.env.ALLOWED_ORIGINS?.split(',') || ['http://localhost:3000'],
+  origin: (origin, callback) => {
+    // No Origin header: curl, server-to-server, same-origin
+    if (!origin) return callback(null, true);
+    return callback(null, isAllowedOrigin(origin));
+  },
   credentials: true,
 }));
 
@@ -106,6 +116,8 @@ app.use('/api/chat', chatRouter);
 app.use('/api/admin/knowledge', adminKnowledgeRouter);
 app.use('/api/upload', uploadRouter);
 app.use('/api/files', filesRouter);
+app.use('/api/tts', ttsRouter);
+app.use('/api/settings', settingsRouter);
 
 // 404 handler
 app.use('*', (req, res) => {

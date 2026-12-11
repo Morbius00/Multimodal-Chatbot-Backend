@@ -3,12 +3,13 @@ import multer from 'multer';
 import path from 'path';
 import fs from 'fs/promises';
 import pdfParse from 'pdf-parse';
-import Tesseract from 'tesseract.js';
 import { z } from 'zod';
 import { authMiddleware, AuthenticatedRequest } from '../auth/jwt';
 import { FileDoc } from '../db/models';
 import { logger } from '../utils/logger';
 import { retrievalService } from '../services/retrieval';
+import { documentChunker } from '../utils/chunk';
+import { getAiSettings } from '../services/user-settings';
 import { storageService } from '../services/storage';
 
 // Configure multer with file size limits
@@ -51,30 +52,21 @@ function inferKind(mime: string) {
   return 'other';
 }
 
-async function extractTextFromFile(filePath: string, kind: string): Promise<string> {
+/**
+ * Text extraction for RAG. Images are NOT OCR'd: the model reads them natively
+ * when attached to a message, and OCR blocked the upload response for seconds.
+ */
+async function extractTextFromFile(filePath: string, kind: string, mime: string): Promise<string> {
   if (kind === 'pdf') {
     const data = await fs.readFile(filePath);
     const parsed = await pdfParse(data);
     return parsed.text || '';
   }
-
-  if (kind === 'image') {
-    const { data: { text } } = await Tesseract.recognize(filePath, 'eng');
-    return text || '';
+  if (mime === 'text/plain') {
+    return fs.readFile(filePath, 'utf8');
   }
-
-  // TODO: support audio transcription
+  // TODO: support audio transcription and .docx
   return '';
-}
-
-function chunkText(text: string, chunkSize = 1000) {
-  const chunks: string[] = [];
-  let i = 0;
-  while (i < text.length) {
-    chunks.push(text.slice(i, i + chunkSize));
-    i += chunkSize;
-  }
-  return chunks;
 }
 
 // POST /upload - upload a file and process it
@@ -135,7 +127,7 @@ router.post('/', authMiddleware, (req, res, next) => {
     // Extract text (pdf/image) from temp file
     let text = '';
     try {
-      text = await extractTextFromFile(tempPath, kind);
+      text = await extractTextFromFile(tempPath, kind, file.mimetype || '');
     } catch (err) {
       logger.error({ err, file: tempPath }, 'Failed to extract text from file');
     }
@@ -174,6 +166,7 @@ router.post('/', authMiddleware, (req, res, next) => {
       ownerId: req.user.sub,
       uri: cloudUrl, // Cloud URL instead of local path
       cloudPublicId, // Store for future operations (delete, etc.)
+      name: file.originalname,
       mime: file.mimetype,
       size: file.size,
       kind,
@@ -182,19 +175,25 @@ router.post('/', authMiddleware, (req, res, next) => {
 
     await fileDoc.save();
 
-    // Add chunks to retrieval DB under collection (conversation-specific or provided)
-    const collection = body.collection || (body.conversationId ? `conversation_${body.conversationId}` : 'uploads');
+    // Index for RAG in the background: the response doesn't wait on embeddings, and the
+    // chat turn that follows reads the file directly (inline PDF / text), so nothing is lost.
     if (text && text.trim().length > 0) {
-      const chunks = chunkText(text, 1200).map((chunk) => ({
-        collection,
-        docId: fileDoc._id.toString(),
-        chunk,
-        title: file.originalname,
-        url: cloudUrl, // Use cloud URL for retrieval references
-        metadata: { mime: file.mimetype, ownerId: req.user!.sub }
-      }));
-
-      await retrievalService.addChunks(chunks);
+      const chunks = documentChunker
+        .chunkDocument(text, { maxChunkSize: 1200, overlap: 150 })
+        .map((c) => c.text);
+      const { apiKey } = await getAiSettings(req.user.sub);
+      void retrievalService
+        .indexDocument({
+          apiKey,
+          ownerId: req.user.sub,
+          docId: fileDoc._id.toString(),
+          title: file.originalname,
+          url: cloudUrl,
+          conversationId: body.conversationId,
+          chunks,
+          metadata: { mime: file.mimetype },
+        })
+        .catch((error) => logger.error({ error, fileId: fileDoc._id }, 'Background indexing failed'));
     }
 
     // Optionally attach the file to a conversation message if conversationId provided

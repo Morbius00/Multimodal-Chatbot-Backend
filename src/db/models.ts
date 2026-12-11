@@ -105,6 +105,16 @@ const userSchema = new Schema({
   role: { type: String, enum: ['user', 'admin'], default: 'user' },
   isActive: { type: Boolean, default: true },
   lastLogin: { type: Date },
+  // Password reset. Only a SHA-256 hash of the emailed token is stored, never the token itself.
+  passwordResetTokenHash: { type: String, select: false, index: true, sparse: true },
+  passwordResetExpires: { type: Date, select: false },
+  passwordResetRequestedAt: { type: Date, select: false },
+  // AI preferences. The user's own API key is stored encrypted (AES-GCM) and never returned by any API.
+  aiModel: { type: String },
+  aiKeyEnc: { type: String, select: false },
+  aiKeyHint: { type: String },
+  // Refresh tokens issued before this moment are rejected (revokes old sessions after a reset)
+  passwordChangedAt: { type: Date },
   metadata: { type: Schema.Types.Mixed },
 }, {
   timestamps: true,
@@ -171,6 +181,7 @@ const fileDocSchema = new Schema({
   size: { type: Number, required: true },
   kind: { type: String, enum: ['image', 'audio', 'pdf', 'doc', 'other'], required: true },
   cloudPublicId: { type: String }, // Cloudinary public ID for file management
+  name: { type: String }, // Original filename, shown to the model and used for citations
   transcripts: [{
     lang: { type: String },
     text: { type: String },
@@ -199,7 +210,12 @@ const knowledgeChunkSchema = new Schema({
   title: { type: String },
   url: { type: String },
   chunk: { type: String, required: true },
-  embedding: { type: [Number], required: true },
+  // Filled in after the chunk is stored (embedding is slow/rate-limited); search falls back to keywords until then.
+  embedding: { type: [Number], default: [] },
+  // Per-user document RAG: who uploaded it, and in which conversation.
+  ownerId: { type: String, index: true },
+  conversationId: { type: String },
+  chunkIndex: { type: Number },
   metadata: { type: Schema.Types.Mixed },
 }, {
   timestamps: true,
@@ -209,6 +225,8 @@ const knowledgeChunkSchema = new Schema({
 // Create indexes
 messageSchema.index({ conversationId: 1, createdAt: 1 });
 knowledgeChunkSchema.index({ collection: 1 });
+knowledgeChunkSchema.index({ ownerId: 1, createdAt: -1 });
+knowledgeChunkSchema.index({ docId: 1 });
 // Note: Vector search index will be created in MongoDB Atlas
 toolSchema.index({ name: 1, version: 1 });
 

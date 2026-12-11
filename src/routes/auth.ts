@@ -1,9 +1,13 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { User } from '../db/models';
 import { hashPassword, comparePassword, generateToken, generateRefreshToken, verifyToken, authMiddleware, AuthenticatedRequest } from '../auth/jwt';
 import { logger } from '../utils/logger';
+import { env } from '../config/env';
 import { signInWithGoogle } from '../auth/google';
+import { sendPasswordResetEmail } from '../services/mailer';
+import { frontendBaseUrl } from '../config/cors';
 
 const router = Router();
 
@@ -19,6 +23,31 @@ const LoginSchema = z.object({
   email: z.string().email(),
   password: z.string().min(1),
 });
+
+const ForgotPasswordSchema = z.object({
+  email: z.string().email(),
+});
+
+const ResetPasswordSchema = z.object({
+  token: z.string().min(20).max(200),
+  password: z.string().min(6).max(200),
+});
+
+const RESET_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
+const RESET_COOLDOWN_MS = 60 * 1000; // at most one email per account per minute
+
+const sha256 = (v: string) => crypto.createHash('sha256').update(v).digest('hex');
+
+/** Tiny in-memory sliding-window limiter (per process; fine for a single free-tier instance). */
+const hits = new Map<string, number[]>();
+function tooMany(key: string, max: number, windowMs: number): boolean {
+  const now = Date.now();
+  const recent = (hits.get(key) ?? []).filter((t) => now - t < windowMs);
+  recent.push(now);
+  hits.set(key, recent);
+  if (hits.size > 5000) for (const [k, v] of hits) if (v.every((t) => now - t >= windowMs)) hits.delete(k);
+  return recent.length > max;
+}
 
 const RefreshTokenSchema = z.object({
   refreshToken: z.string().min(1),
@@ -327,6 +356,91 @@ router.post('/login', async (req, res) => {
   }
 });
 
+// POST /auth/forgot-password - email a single-use reset link.
+// Always answers the same way so it can't be used to discover which emails have accounts.
+router.post('/forgot-password', async (req, res) => {
+  const generic = {
+    success: true,
+    message: 'If an account exists for that email, a password reset link has been sent. It is valid for 1 hour.',
+  };
+  try {
+    const { email } = ForgotPasswordSchema.parse(req.body);
+
+    if (tooMany(`forgot:${req.ip}`, env.RESET_RATE_LIMIT, 15 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many requests', message: 'Too many reset requests. Please try again in a few minutes.' });
+      return;
+    }
+
+    const user = await User.findOne({ email: email.toLowerCase() }).select('+passwordResetRequestedAt');
+    if (user && user.isActive) {
+      const last = user.passwordResetRequestedAt?.getTime() ?? 0;
+      if (Date.now() - last >= RESET_COOLDOWN_MS) {
+        const token = crypto.randomBytes(32).toString('base64url');
+        user.passwordResetTokenHash = sha256(token);
+        user.passwordResetExpires = new Date(Date.now() + RESET_TOKEN_TTL_MS);
+        user.passwordResetRequestedAt = new Date();
+        await user.save();
+
+        const link = `${frontendBaseUrl(req.get('origin'))}/?reset_token=${encodeURIComponent(token)}`;
+        // Not awaited: response time must not reveal whether the account exists.
+        void sendPasswordResetEmail(user.email, user.name, link).catch((error) =>
+          logger.error({ error, userId: user._id }, 'Failed to send password reset email')
+        );
+        logger.info({ userId: user._id }, 'Password reset requested');
+      }
+    }
+    res.json(generic);
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      res.status(400).json({ error: 'Invalid request data', message: 'Please enter a valid email address.', details: error.errors });
+      return;
+    }
+    logger.error({ error }, 'Forgot password failed');
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// POST /auth/reset-password - set a new password using the emailed token
+router.post('/reset-password', async (req, res) => {
+  try {
+    const { token, password } = ResetPasswordSchema.parse(req.body);
+
+    if (tooMany(`reset:${req.ip}`, env.RESET_RATE_LIMIT * 2, 15 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many requests', message: 'Too many attempts. Please try again in a few minutes.' });
+      return;
+    }
+
+    // One atomic step: only a matching, unexpired token can be consumed, and only once.
+    const hashedPassword = await hashPassword(password);
+    const user = await User.findOneAndUpdate(
+      { passwordResetTokenHash: sha256(token), passwordResetExpires: { $gt: new Date() } },
+      {
+        $set: { password: hashedPassword, passwordChangedAt: new Date() },
+        $unset: { passwordResetTokenHash: '', passwordResetExpires: '', passwordResetRequestedAt: '' },
+      }
+    );
+
+    if (!user) {
+      res.status(400).json({
+        error: 'Invalid or expired token',
+        message: 'This reset link is invalid or has expired. Please request a new one.',
+      });
+      return;
+    }
+
+    logger.info({ userId: user._id }, 'Password reset completed');
+    res.json({ success: true, message: 'Your password has been updated. You can now sign in.' });
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      res.status(400).json({ error: 'Invalid request data', message: 'Password must be at least 6 characters.', details: error.errors });
+      return;
+    }
+    logger.error({ error }, 'Reset password failed');
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+
 /**
  * @swagger
  * /api/auth/refresh:
@@ -413,6 +527,12 @@ router.post('/refresh', async (req, res) => {
       return;
     }
     
+    // A password reset revokes every refresh token issued before it
+    if (user.passwordChangedAt && payload.iat < Math.floor(user.passwordChangedAt.getTime() / 1000)) {
+      res.status(401).json({ error: 'Invalid token', message: 'Session expired. Please sign in again.' });
+      return;
+    }
+
     // Generate new tokens
     const newToken = generateToken(user._id.toString(), user.role);
     const newRefreshToken = generateRefreshToken(user._id.toString());

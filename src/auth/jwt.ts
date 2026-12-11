@@ -14,6 +14,9 @@ const JwtPayloadSchema = z.object({
   // Add any additional claims as needed
   role: z.string().optional(),
   tenant: z.string().optional(),
+  // 'refresh' for refresh tokens. Must be declared: zod strips unknown keys, which made
+  // /api/auth/refresh reject every refresh token as "not a refresh token".
+  type: z.string().optional(),
 });
 
 export type JwtPayload = z.infer<typeof JwtPayloadSchema>;

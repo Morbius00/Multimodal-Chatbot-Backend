@@ -1,4 +1,4 @@
-import { Router, Request, Response } from 'express';
+import { Router, Response } from 'express';
 import { z } from 'zod';
 import { Message, Conversation } from '../db/models';
 import { authMiddleware, AuthenticatedRequest } from '../auth/jwt';
@@ -6,146 +6,151 @@ import { chatOrchestrator } from '../services/orchestrator';
 import { logger } from '../utils/logger';
 import { generateConversationTitle, shouldUpdateConversationTitle } from '../utils/conversation';
 import { getAgentConfig } from '../agents/config';
+import type { AgentEvent } from '../agent/types';
 
 const router = Router();
 
-// Validation schemas
 const ChatRequestSchema = z.object({
   conversationId: z.string().min(1),
   agentKey: z.string().optional(),
-  text: z.string().min(1),
+  text: z.string().min(1).max(50_000),
   attachmentIds: z.array(z.string()).optional(),
+  webSearch: z.boolean().optional(),
+  location: z
+    .object({
+      lat: z.number().min(-90).max(90),
+      lon: z.number().min(-180).max(180),
+      accuracy: z.number().min(0).max(1_000_000).optional(),
+    })
+    .optional(),
 });
 
-// SSE helper functions
-function sseInit(res: Response): void {
-  res.writeHead(200, {
-    'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache',
-    'Connection': 'keep-alive',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Cache-Control',
-  });
+/**
+ * Shared by the streaming and non-streaming endpoints: verify ownership,
+ * persist the user's message, and set the conversation title on the first message.
+ * Returns null (after responding) when the request can't proceed.
+ */
+async function prepareTurn(req: AuthenticatedRequest, res: Response) {
+  const parsed = ChatRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid request data', details: parsed.error.errors });
+    return null;
+  }
+  if (!req.user) {
+    res.status(401).json({ error: 'User not authenticated' });
+    return null;
+  }
+  const { conversationId, agentKey, text, attachmentIds, webSearch, location } = parsed.data;
+
+  const conversation = await Conversation.findOne({ _id: conversationId, userId: req.user.sub });
+  if (!conversation) {
+    res.status(404).json({ error: 'Conversation not found' });
+    return null;
+  }
+
+  const finalAgentKey = agentKey || conversation.agentKey;
+  const userMessage = await new Message({
+    conversationId,
+    role: 'user',
+    text,
+    ...(attachmentIds && attachmentIds.length > 0 ? { attachments: attachmentIds } : {}),
+    // What was switched on for this message, shown as small tags under the prompt (never the coordinates)
+    metadata: { companion: finalAgentKey, webSearch: !!webSearch, location: !!location },
+  }).save();
+
+  try {
+    if ((await Message.countDocuments({ conversationId, role: 'user' })) === 1) {
+      const agentDisplayName = getAgentConfig(finalAgentKey)?.displayName || '';
+      if (shouldUpdateConversationTitle(conversation.title || undefined, agentDisplayName)) {
+        conversation.title = generateConversationTitle(text);
+        await conversation.save();
+      }
+    }
+  } catch (error) {
+    logger.error({ error, conversationId }, 'Failed to update conversation title'); // never fail the chat over this
+  }
+
+  return {
+    conversationId,
+    agentKey: finalAgentKey,
+    text,
+    attachmentIds,
+    webSearch,
+    location,
+    userId: req.user.sub,
+    userMessageId: userMessage._id.toString(),
+  };
 }
 
-function sseSend(res: Response, type: string, data: any): void {
-  const event = `data: ${JSON.stringify({ type, data })}\n\n`;
-  res.write(event);
-}
-
-function sseRefusal(res: Response, message: string): void {
-  sseSend(res, 'error', { message });
-  res.end();
-}
-
-// POST /chat/stream - Stream chat response via SSE
+// --------------------------------------------------------------------------
+// POST /chat/stream - Server-Sent Events. Frames: {type, data}
+//   start | status | tool_start | tool_end | token | sources | final | error
+// --------------------------------------------------------------------------
 router.post('/stream', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { conversationId, agentKey, text, attachmentIds } = ChatRequestSchema.parse(req.body);
-    
-    if (!req.user) {
-      sseRefusal(res, 'User not authenticated');
-      return;
-    }
+    const turn = await prepareTurn(req, res);
+    if (!turn) return;
 
-    // Verify conversation belongs to user
-    const conversation = await Conversation.findOne({
-      _id: conversationId,
-      userId: req.user.sub,
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no', // stop nginx/Render proxies from buffering the stream
     });
+    res.flushHeaders();
 
-    if (!conversation) {
-      sseRefusal(res, 'Conversation not found');
-      return;
-    }
-
-    // Use provided agentKey or conversation's agentKey
-    const finalAgentKey = agentKey || conversation.agentKey;
-
-    // Save user message first
-    const userMessageData: any = {
-      conversationId,
-      role: 'user',
-      text,
+    const send = (type: string, data: unknown) => {
+      if (!res.writableEnded) res.write(`data: ${JSON.stringify({ type, data })}\n\n`);
     };
-    
-    // Only include attachments if provided and not empty
-    if (attachmentIds && attachmentIds.length > 0) {
-      userMessageData.attachments = attachmentIds;
-    }
-    
-    const userMessage = new Message(userMessageData);
-    await userMessage.save();
 
-    logger.info({ 
-      messageId: userMessage._id,
-      conversationId,
-      agentKey: finalAgentKey,
-      userId: req.user.sub 
-    }, 'User message saved');
+    // Stop button / closed tab => abort the model call (saves free-tier quota too).
+    const abort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableFinished) abort.abort();
+    });
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) res.write(': ping\n\n');
+    }, 15_000);
 
-    // Update conversation title if it's the first message
+    send('start', { userMessageId: turn.userMessageId });
+
     try {
-      const messageCount = await Message.countDocuments({ 
-        conversationId,
-        role: 'user'
+      const result = await chatOrchestrator.processChatRequest({
+        ...turn,
+        signal: abort.signal,
+        emit: (e: AgentEvent) => {
+          switch (e.type) {
+            case 'token': send('token', { text: e.text }); break;
+            case 'status': send('status', { text: e.text }); break;
+            case 'tool_start': send('tool_start', { id: e.id, name: e.name, label: e.label }); break;
+            case 'tool_end': send('tool_end', { id: e.id, name: e.name, ok: e.ok }); break;
+            case 'sources': send('sources', { sources: e.sources }); break;
+          }
+        },
       });
 
-      // If this is the first user message and title hasn't been customized
-      if (messageCount === 1) {
-        const agentConfig = getAgentConfig(finalAgentKey);
-        const agentDisplayName = agentConfig?.displayName || '';
-        
-        if (shouldUpdateConversationTitle(conversation.title || undefined, agentDisplayName)) {
-          const newTitle = generateConversationTitle(text);
-          conversation.title = newTitle;
-          await conversation.save();
-          
-          logger.info({ 
-            conversationId,
-            oldTitle: conversation.title,
-            newTitle 
-          }, 'Conversation title updated with first message');
-        }
+      if (!result.success) send('error', { message: result.error || 'Chat processing failed', code: result.errorCode });
+      else {
+        send('final', {
+          messageId: result.messageId,
+          success: true,
+          stopped: !!result.stopped,
+          model: result.model,
+          requestedModel: result.requestedModel,
+          fellBack: !!result.fellBack,
+        });
       }
-    } catch (error) {
-      // Don't fail the request if title update fails
-      logger.error({ error, conversationId }, 'Failed to update conversation title');
+    } finally {
+      clearInterval(heartbeat);
+      res.end();
     }
-
-    // Initialize SSE
-    sseInit(res);
-
-    // Process chat request
-    const result = await chatOrchestrator.processChatRequest({
-      conversationId,
-      agentKey: finalAgentKey,
-      text,
-      attachmentIds,
-      userId: req.user.sub,
-    });
-
-    if (!result.success) {
-      sseRefusal(res, result.error || 'Chat processing failed');
-      return;
-    }
-
-    // Send final response
-    sseSend(res, 'final', { 
-      messageId: result.messageId,
-      success: true 
-    });
-    
-    res.end();
-
   } catch (error) {
-    if (error instanceof z.ZodError) {
-      sseRefusal(res, 'Invalid request data');
-      return;
-    }
-
     logger.error({ error }, 'Chat stream error');
-    sseRefusal(res, 'Internal server error');
+    if (!res.headersSent) res.status(500).json({ error: 'Internal server error' });
+    else if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify({ type: 'error', data: { message: 'Internal server error' } })}\n\n`);
+      res.end();
+    }
   }
 });
 
@@ -230,99 +235,19 @@ router.post('/stream', authMiddleware, async (req: AuthenticatedRequest, res: Re
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
-// POST /chat - Non-streaming chat endpoint (for testing)
+// POST /chat - Non-streaming variant (same agent, returns the full reply at once)
 router.post('/', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { conversationId, agentKey, text, attachmentIds } = ChatRequestSchema.parse(req.body);
-    
-    if (!req.user) {
-      res.status(401).json({ error: 'User not authenticated' });
-      return;
-    }
+    const turn = await prepareTurn(req, res);
+    if (!turn) return;
 
-    // Verify conversation belongs to user
-    const conversation = await Conversation.findOne({
-      _id: conversationId,
-      userId: req.user.sub,
-    });
-
-    if (!conversation) {
-      res.status(404).json({ error: 'Conversation not found' });
-      return;
-    }
-
-    const finalAgentKey = agentKey || conversation.agentKey;
-
-    // Save user message
-    const userMessageData: any = {
-      conversationId,
-      role: 'user',
-      text,
-    };
-    
-    // Only include attachments if provided and not empty
-    if (attachmentIds && attachmentIds.length > 0) {
-      userMessageData.attachments = attachmentIds;
-    }
-    
-    const userMessage = new Message(userMessageData);
-    await userMessage.save();
-
-    // Update conversation title if it's the first message
-    try {
-      const messageCount = await Message.countDocuments({ 
-        conversationId,
-        role: 'user'
-      });
-
-      // If this is the first user message and title hasn't been customized
-      if (messageCount === 1) {
-        const agentConfig = getAgentConfig(finalAgentKey);
-        const agentDisplayName = agentConfig?.displayName || '';
-        
-        if (shouldUpdateConversationTitle(conversation.title || undefined, agentDisplayName)) {
-          const newTitle = generateConversationTitle(text);
-          conversation.title = newTitle;
-          await conversation.save();
-          
-          logger.info({ 
-            conversationId,
-            oldTitle: conversation.title,
-            newTitle 
-          }, 'Conversation title updated with first message');
-        }
-      }
-    } catch (error) {
-      // Don't fail the request if title update fails
-      logger.error({ error, conversationId }, 'Failed to update conversation title');
-    }
-
-    // Process chat request
-    const result = await chatOrchestrator.processChatRequest({
-      conversationId,
-      agentKey: finalAgentKey,
-      text,
-      attachmentIds,
-      userId: req.user.sub,
-    });
-
+    const result = await chatOrchestrator.processChatRequest(turn);
     if (!result.success) {
-      res.status(500).json({ error: result.error });
+      res.status(500).json({ error: result.error, code: result.errorCode });
       return;
     }
-
-    res.json({
-      success: true,
-      messageId: result.messageId,
-      message: result.message,
-    });
-
+    res.json({ success: true, messageId: result.messageId, message: result.message, sources: result.sources, model: result.model, fellBack: !!result.fellBack });
   } catch (error) {
-    if (error instanceof z.ZodError) {
-      res.status(400).json({ error: 'Invalid request data', details: error.errors });
-      return;
-    }
-
     logger.error({ error }, 'Chat error');
     res.status(500).json({ error: 'Internal server error' });
   }
